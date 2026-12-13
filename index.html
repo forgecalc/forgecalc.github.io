@@ -21248,7 +21248,7 @@ $('b-sweep').onclick=()=>{
 // ---------- OCR ----------
 function parseK(numStr,unit){
   const v=parseFloat(String(numStr).replace(',','.'));if(!isFinite(v))return null;
-  const u=(unit||'').toLowerCase();const m={k:1e3,m:1e6,b:1e9,t:1e12,'천':1e3,'만':1e4,'억':1e8}[u]||1;return v*m;
+  const u=(unit||'').toLowerCase();const m={k:1e3,m:1e6,b:1e9,t:1e12,q:1e15,'천':1e3,'만':1e4,'억':1e8}[u]||1;return v*m;
 }
 function setBig(p,key,val){
   let u='1';if(val>=1e12)u='t';else if(val>=1e9)u='b';else if(val>=1e6)u='m';else if(val>=1e3)u='k';
@@ -21261,7 +21261,7 @@ function ocrFill(text,p){
     [['dmg',/총\s*피해|총\s*공격력/],['hp',/총\s*체력/]].forEach(q=>{
       if(got[q[0]])return;const kw=line.match(q[1]);if(!kw)return;
       const before=line.slice(0,kw.index),after=line.slice(kw.index+kw[0].length);
-      let m=before.match(/(\d+(?:[.,]\d+)?)\s*([kmbt억만천])?\s*$/i)||after.match(/^\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*([kmbt억만천])?/i);
+      let m=before.match(/(\d+(?:[.,]\d+)?)\s*([kmbtq억만천])?\s*$/i)||after.match(/^\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*([kmbtq억만천])?/i);
       if(m){const v=parseK(m[1],m[2]);if(v){setBig(p,q[0],v);got[q[0]]=1;}}
     });
     const segs=line.split('+');
@@ -21287,6 +21287,42 @@ function ocrFill(text,p){
   }
   reset();
 }
+// 프로필 오른쪽 위 '219t 총 피해 / 371t 총 체력'만 따로 읽은 텍스트를 해석한다.
+// 작은 외곽선 글꼴이라 '총'이 '='나 다른 글자로 읽히는 경우가 있어, 숫자+단위 바로 뒤의 '피해'/'체력'으로 판단한다.
+// 이 완화는 잘라 낸 영역에만 쓰므로 아래쪽 '+14.5% 피해' 같은 줄과 섞이지 않는다.
+function ocrTotals(text,p){
+  const found={};
+  for(const raw of String(text||'').split(/\r?\n/)){
+    const line=raw.trim();if(!line||line.includes('%'))continue;
+    const m=line.match(/(\d+(?:[.,]\d+)?)\s*([kmbtq])?\s*\S{0,2}\s*(피해|공격력|체력)/i);if(!m)continue;
+    const key=m[3]==='체력'?'hp':'dmg';if(found[key])continue;
+    found[key]={num:m[1],unit:m[2]||''};
+  }
+  // 한쪽만 단위가 빠졌으면 단위가 잘못 읽힌 것으로 보고 그 값은 쓰지 않는다(전체 이미지에서 읽은 값을 유지).
+  const anyUnit=Object.values(found).some(x=>x.unit);
+  const got={};
+  for(const k of ['dmg','hp']){const x=found[k];if(!x)continue;if(anyUnit&&!x.unit)continue;const v=parseK(x.num,x.unit);if(v){setBig(p,k,v);got[k]=1;}}
+  if(Object.keys(got).length)reset();
+  return got;
+}
+// '대장간' 글자를 기준으로 그 아래 두 줄(총 피해·총 체력)이 들어가는 영역을 찾는다. 못 찾으면 화면 비율로 자른다.
+function totalsRect(data,c){
+  const W=c.width,H=c.height;const w=(data&&data.words||[]).find(x=>/대장/.test(x.text||''));
+  let r;
+  if(w&&w.bbox){const b=w.bbox,lh=Math.max(10,b.y1-b.y0);r={x:b.x0-6*lh,y:b.y0-0.4*lh,x2:b.x1+3.5*lh,y2:b.y1+3.2*lh};}
+  else r={x:W*0.62,y:H*0.205,x2:W*0.89,y2:H*0.25};
+  const x=Math.max(0,Math.round(r.x)),y=Math.max(0,Math.round(r.y));
+  return {x,y,w:Math.max(1,Math.min(W,Math.round(r.x2))-x),h:Math.max(1,Math.min(H,Math.round(r.y2))-y)};
+}
+// 잘라 낸 영역을 확대·흑백 변환한다(작은 글씨는 2배로 키우면 단위까지 정확히 읽힌다).
+function cropCanvas(src,r,scale){
+  const c=document.createElement('canvas');c.width=Math.round(r.w*scale);c.height=Math.round(r.h*scale);
+  const g=c.getContext('2d');g.imageSmoothingEnabled=true;g.imageSmoothingQuality='high';
+  g.drawImage(src,r.x,r.y,r.w,r.h,0,0,c.width,c.height);
+  const d=g.getImageData(0,0,c.width,c.height),a=d.data;
+  for(let i=0;i<a.length;i+=4){const v=0.299*a[i]+0.587*a[i+1]+0.114*a[i+2];a[i]=a[i+1]=a[i+2]=v;}
+  g.putImageData(d,0,0);return c;
+}
 let _worker=null,_logger=null;
 function getWorker(){if(_worker)return _worker;_worker=Tesseract.createWorker('kor+eng',1,{logger:m=>{if(_logger)_logger(m);}}).catch(e=>{_worker=null;throw e;});return _worker;}
 function toCanvas(f){
@@ -21298,15 +21334,21 @@ function ocrImage(f,p){
   if(typeof Tesseract==='undefined'){st.textContent='Tesseract 로드 실패(인터넷 확인) — 수동 입력';return;}
   st.textContent='📷 이미지 분석 중… (첫 실행은 언어데이터 다운로드로 수십초)';
   _logger=m=>{if(m&&m.status==='recognizing text'&&typeof m.progress==='number')st.textContent='📷 인식 중 '+Math.round(m.progress*100)+'%';};
-  Promise.all([getWorker(),toCanvas(f)]).then(a=>a[0].recognize(a[1]))
-    .then(res=>{const t=(res.data&&res.data.text)||'';$(p+'raw').value=t;ocrFill(t,p);st.textContent='완료 ✓ (값 확인·수정)';})
+  Promise.all([getWorker(),toCanvas(f)]).then(async([w,c])=>{
+      const res=await w.recognize(c);const t=(res.data&&res.data.text)||'';let t2='';
+      // 2차 인식: 오른쪽 위 총 피해·총 체력 영역만 잘라 확대해서 다시 읽는다
+      try{st.textContent='📷 총 피해·체력 영역 다시 읽는 중…';const r2=await w.recognize(cropCanvas(c,totalsRect(res.data,c),2));t2=(r2.data&&r2.data.text)||'';}catch(e){}
+      return {t,t2};
+    })
+    .then(({t,t2})=>{$(p+'raw').value=t+(t2?'\n[총합 영역]\n'+t2:'');ocrFill(t,p);const g=ocrTotals(t2,p);
+      st.textContent='완료 ✓ (값 확인·수정)'+(g.dmg&&g.hp?'':' — 총 피해/체력을 못 읽었으면 직접 입력');})
     .catch(err=>{st.textContent='OCR 실패: '+(err&&err.message||err);})
     .then(()=>{_logger=null;},()=>{_logger=null;});
 }
 let pasteTarget='foe-';
 for(const p of ['me-','foe-']){
   $(p+'file').addEventListener('change',e=>{const f=e.target.files&&e.target.files[0];if(f){pasteTarget=p;ocrImage(f,p);}});
-  $(p+'raw').addEventListener('change',e=>ocrFill(e.target.value,p));
+  $(p+'raw').addEventListener('change',e=>{const parts=e.target.value.split('[총합 영역]');ocrFill(parts[0],p);if(parts[1])ocrTotals(parts[1],p);});
   $(p+'paste').addEventListener('click',async()=>{pasteTarget=p;try{const items=await navigator.clipboard.read();for(const it of items){const ty=it.types.find(t=>t.startsWith('image/'));if(ty){ocrImage(await it.getType(ty),p);return;}}$(p+'st').textContent='클립보드에 이미지가 없습니다';}catch(e){$(p+'st').textContent='클립보드 접근 불가 — Ctrl+V로 붙여넣으세요';}});
   document.querySelector('.panel.'+(p==='me-'?'me':'foe')).addEventListener('click',()=>{pasteTarget=p;});
 }
